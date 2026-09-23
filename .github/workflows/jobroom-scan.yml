@@ -3,8 +3,9 @@ name: Daily Job-Room scan
 on:
   workflow_dispatch:
   schedule:
-    # GitHub cron uses UTC. 07:00 UTC is 09:00 in Switzerland during CEST.
-    - cron: '0 7 * * *'
+    # GitHub cron uses UTC. 07:17 UTC is 09:17 in Switzerland during CEST.
+    # A non-zero minute avoids top-of-hour congestion and this edit reactivates the schedule after inactivity.
+    - cron: '17 7 * * *'
   push:
     paths:
       - 'scan_jobroom.py'
@@ -107,4 +108,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh issue create --title "Job-Room scan result ${{ github.run_id }}" --body-file issue_body.md
 
-# Manual refresh marker: 2026-07-20
+# Schedule reactivation marker: 2026-09-23
