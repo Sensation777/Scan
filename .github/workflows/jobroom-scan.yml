@@ -3,13 +3,18 @@ name: Daily Job-Room scan
 on:
   workflow_dispatch:
   schedule:
-    # GitHub cron uses UTC. 07:17 UTC is 09:17 in Switzerland during CEST.
-    # A non-zero minute avoids top-of-hour congestion and this edit reactivates the schedule after inactivity.
+    # GitHub cron uses UTC. Primary: 06:17 UTC; fallback: 07:17 UTC.
+    # The freshness guard below suppresses duplicate scans when the primary result already exists.
+    - cron: '17 6 * * *'
     - cron: '17 7 * * *'
   push:
     paths:
       - 'scan_jobroom.py'
       - '.github/workflows/jobroom-scan.yml'
+
+concurrency:
+  group: jobroom-scan
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -20,13 +25,47 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Decide whether a scan is needed
+        id: guard
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "${{ github.event_name }}" != "schedule" ]]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "Non-schedule event: run immediately."
+            exit 0
+          fi
+
+          latest_created="$(gh api "repos/${GITHUB_REPOSITORY}/issues?state=all&sort=created&direction=desc&per_page=30" \
+            --jq '[.[] | select(.pull_request == null) | select(.title | startswith("Job-Room scan result"))][0].created_at // ""')"
+          if [[ -z "$latest_created" ]]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "No prior scan issue found: run."
+            exit 0
+          fi
+
+          now_epoch="$(date -u +%s)"
+          last_epoch="$(date -u -d "$latest_created" +%s)"
+          age_seconds="$((now_epoch - last_epoch))"
+          if (( age_seconds < 21600 )); then
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            echo "A scan result was published $age_seconds seconds ago; skip this fallback trigger."
+          else
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "Latest scan result is $age_seconds seconds old; run."
+          fi
       - uses: actions/checkout@v4
+        if: steps.guard.outputs.should_run == 'true'
       - uses: actions/setup-python@v5
+        if: steps.guard.outputs.should_run == 'true'
         with:
           python-version: '3.12'
       - name: Install dependency
+        if: steps.guard.outputs.should_run == 'true'
         run: python -m pip install --disable-pip-version-check requests
       - name: Run Job-Room scanner
+        if: steps.guard.outputs.should_run == 'true'
         id: scanner
         shell: bash
         run: |
@@ -37,6 +76,7 @@ jobs:
           tail -n 250 scan.log
           exit 0
       - name: Prepare diagnostic report
+        if: steps.guard.outputs.should_run == 'true'
         shell: bash
         run: |
           python - <<'PY'
@@ -104,8 +144,9 @@ jobs:
           Path('issue_body.md').write_text(body[:60000], encoding='utf-8')
           PY
       - name: Publish diagnostic report as issue
+        if: steps.guard.outputs.should_run == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh issue create --title "Job-Room scan result ${{ github.run_id }}" --body-file issue_body.md
 
-# Schedule reactivation marker: 2026-09-23
+# Schedule resilience marker: 2026-09-24
