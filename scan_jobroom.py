@@ -232,7 +232,9 @@ def unpack_search_response(response: requests.Response) -> tuple[list[dict[str, 
     total = int(total_header) if total_header and total_header.isdigit() else None
 
     if isinstance(payload, list):
-        return [x for x in payload if isinstance(x, dict)], total
+        if not all(isinstance(x, dict) for x in payload):
+            raise ValueError('Search response contains non-object job entries')
+        return payload, total
     if isinstance(payload, dict):
         for key in ("content", "jobs", "results"):
             value = payload.get(key)
@@ -240,8 +242,10 @@ def unpack_search_response(response: requests.Response) -> tuple[list[dict[str, 
                 if total is None:
                     candidate_total = payload.get("totalElements") or payload.get("total")
                     total = candidate_total if isinstance(candidate_total, int) else None
-                return [x for x in value if isinstance(x, dict)], total
-    return [], total
+                if not all(isinstance(x, dict) for x in value):
+                    raise ValueError('Search response contains non-object job entries')
+                return value, total
+    raise ValueError('Unrecognized Job-Room search response schema')
 
 
 def search_query(session: requests.Session, query: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -295,7 +299,12 @@ def fetch_detail(session: requests.Session, job_id: str) -> tuple[dict[str, Any]
         response = session.get(DETAIL_URL.format(job_id=job_id), timeout=REQUEST_TIMEOUT)
         response.raise_for_status()
         payload = response.json()
-        return (payload if isinstance(payload, dict) else None), ""
+        if not isinstance(payload, dict) or not payload:
+            raise ValueError('Invalid Job-Room detail response schema')
+        job = payload.get('jobAdvertisement', payload)
+        if not isinstance(job, dict) or not isinstance(job.get('jobContent'), dict):
+            raise ValueError('Job-Room detail response is missing jobContent')
+        return payload, ""
     except Exception as exc:
         return None, f"{type(exc).__name__}: {exc}"
 
