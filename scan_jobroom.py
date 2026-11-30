@@ -17,6 +17,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
@@ -240,12 +241,51 @@ def unpack_search_response(response: requests.Response) -> tuple[list[dict[str, 
             value = payload.get(key)
             if isinstance(value, list):
                 if total is None:
-                    candidate_total = payload.get("totalElements") or payload.get("total")
-                    total = candidate_total if isinstance(candidate_total, int) else None
+                    candidate_total = payload.get("totalElements")
+                    if candidate_total is None:
+                        candidate_total = payload.get("total")
+                    if candidate_total is not None and (type(candidate_total) is not int or candidate_total < 0):
+                        raise ValueError("Invalid Job-Room result count")
+                    total = candidate_total
                 if not all(isinstance(x, dict) for x in value):
                     raise ValueError('Search response contains non-object job entries')
                 return value, total
     raise ValueError('Unrecognized Job-Room search response schema')
+
+
+def listed_job_id(item: dict[str, Any]) -> str:
+    wrapped = item.get("jobAdvertisement")
+    job = wrapped if isinstance(wrapped, dict) else item
+    return str(job.get("id") or job.get("stellennummerEgov") or "")
+
+
+def next_search_url(response: requests.Response) -> str | None:
+    link = response.links.get("next")
+    if link is None:
+        return None
+    target = urljoin(response.url, link["url"])
+    parts = urlsplit(target)
+    expected = urlsplit(SEARCH_URL)
+    if (parts.scheme, parts.netloc, parts.path) != (expected.scheme, expected.netloc, expected.path) or parts.fragment:
+        raise ValueError("Unexpected destination in Job-Room pagination link")
+    return target
+
+
+def search_http_error(response: requests.Response, page_number: int, used_link: bool) -> str:
+    # Issues are public. Keep only protocol metadata, never response bodies or cookies.
+    media_type = response.headers.get("Content-Type", "").partition(";")[0].lower()
+    kinds = {
+        "application/json": "JSON",
+        "application/problem+json": "problem JSON",
+        "text/html": "HTML",
+        "text/plain": "text",
+    }
+    route = "server next link" if used_link else "numbered page"
+    message = f"HTTP {response.status_code} on page {page_number} ({route}, {kinds.get(media_type, 'other/unspecified')} response)"
+    request_id = response.headers.get("X-Request-ID", "")
+    if re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", request_id):
+        message += f", request ID {request_id}"
+    return message
 
 
 def search_query(session: requests.Session, query: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -266,25 +306,55 @@ def search_query(session: requests.Session, query: str) -> tuple[list[dict[str, 
         "cantonCodes": [],
     }
 
+    seen_ids: set[str] = set()
+    seen_urls: set[str] = set()
+    next_url = None
     for page in range(MAX_PAGES_PER_QUERY):
         try:
-            response = session.post(
-                SEARCH_URL,
-                params={"sort": "date_desc", "_ng": "ZW4=", "page": page, "size": PAGE_SIZE},
-                json=body,
-                timeout=REQUEST_TIMEOUT,
-            )
+            params = None if next_url else {
+                "sort": "date_desc", "_ng": "ZW4=", "page": page, "size": PAGE_SIZE,
+            }
+            response = session.post(next_url or SEARCH_URL, params=params, json=body, timeout=REQUEST_TIMEOUT)
             response.raise_for_status()
+            seen_urls.add(response.url)
             page_rows, total = unpack_search_response(response)
             if reported_total is None:
                 reported_total = total
+            elif total is not None and total != reported_total:
+                raise ValueError(f"Result count changed from {reported_total} to {total} while paging")
+
+            page_ids = {listed_job_id(row) for row in page_rows}
+            if "" in page_ids or len(page_ids) != len(page_rows) or seen_ids.intersection(page_ids):
+                raise ValueError("Missing or duplicate job ID in search results")
+            seen_ids.update(page_ids)
             rows.extend(page_rows)
-            if len(page_rows) < PAGE_SIZE:
+            if reported_total is not None:
+                if len(rows) == reported_total:
+                    break
+                if len(rows) > reported_total:
+                    raise ValueError(f"Received more jobs than the reported {reported_total}")
+
+            next_url = next_search_url(response)
+            if next_url in seen_urls:
+                raise ValueError("Job-Room returned a repeated pagination link")
+            if not page_rows or (not next_url and len(page_rows) < PAGE_SIZE):
+                if reported_total is not None:
+                    raise ValueError(f"Search ended after {len(rows)} of {reported_total} jobs")
+                if next_url:
+                    raise ValueError("Empty search page still advertises a next page")
                 break
             time.sleep(0.15)
-        except Exception as exc:  # Keep other queries running and record exact failure.
+        except requests.HTTPError as exc:
+            if exc.response is not None:
+                error = search_http_error(exc.response, page + 1, next_url is not None)
+            else:
+                error = f"HTTPError: {exc}"
+            break
+        except Exception as exc:  # Preserve completed pages and continue with other queries.
             error = f"{type(exc).__name__}: {exc}"
             break
+    else:
+        error = f"Reached the {MAX_PAGES_PER_QUERY}-page limit before confirming the end of results"
 
     return rows, {
         "query": query,
@@ -341,11 +411,7 @@ def main() -> None:
         query_reports.append(report)
         print(json.dumps(report, ensure_ascii=False), flush=True)
         for item in rows:
-            wrapped = item.get("jobAdvertisement") if isinstance(item, dict) else None
-            job = wrapped if isinstance(wrapped, dict) else item
-            job_id = str(job.get("id") or job.get("stellennummerEgov") or "") if isinstance(job, dict) else ""
-            if not job_id:
-                continue
+            job_id = listed_job_id(item)
             raw_by_id.setdefault(job_id, item)
             matched_by_id[job_id].add(query)
         time.sleep(0.15)

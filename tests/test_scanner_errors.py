@@ -1,15 +1,17 @@
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import requests
 
-from scan_jobroom import fetch_detail, search_query, unpack_search_response
+from scan_jobroom import SEARCH_URL, fetch_detail, search_query, unpack_search_response
 
 
 def response(payload):
     result = Mock()
     result.json.return_value = payload
     result.headers = {}
+    result.url = SEARCH_URL
+    result.links = {}
     return result
 
 
@@ -62,6 +64,95 @@ class ScannerErrorTests(unittest.TestCase):
                 session = Mock()
                 session.get.return_value = response(payload)
                 self.assertEqual(fetch_detail(session, '123'), (payload, ''))
+
+
+class SearchPaginationTests(unittest.TestCase):
+    def setUp(self):
+        self.session = Mock()
+        size = patch("scan_jobroom.PAGE_SIZE", 2)
+        sleep = patch("scan_jobroom.time.sleep")
+        size.start()
+        sleep.start()
+        self.addCleanup(size.stop)
+        self.addCleanup(sleep.stop)
+
+    def page(self, ids, total=None, next_link=None, url=SEARCH_URL):
+        result = response([{"id": job_id} for job_id in ids])
+        result.url = url
+        if total is not None:
+            result.headers["X-Total-Count"] = str(total)
+        if next_link is not None:
+            result.links = {"next": {"url": next_link}}
+        return result
+
+    def scan(self, *pages):
+        self.session.post.side_effect = pages
+        return search_query(self.session, "retrieval")
+
+    def test_exact_total_needs_no_extra_request(self):
+        _, report = self.scan(self.page(["a", "b"], 2))
+        self.assertEqual(report["error"], "")
+        self.assertEqual(self.session.post.call_count, 1)
+
+    def test_wrapped_zero_is_preserved(self):
+        self.assertEqual(unpack_search_response(response({"content": [], "totalElements": 0})), ([], 0))
+
+    def test_follows_server_link_and_reuses_public_query(self):
+        target = SEARCH_URL + "?page=1&size=2&sort=date_desc"
+        _, report = self.scan(self.page(["a"], 3, "?page=1&size=2&sort=date_desc"), self.page(["b", "c"], 3, url=target))
+        first, second = self.session.post.call_args_list
+        self.assertFalse(report["error"])
+        self.assertEqual(second.args, (target,))
+        self.assertIsNone(second.kwargs["params"])
+        self.assertEqual(second.kwargs["json"], first.kwargs["json"])
+        self.assertIs(first.kwargs["json"]["displayRestricted"], False)
+
+    def test_numbered_fallback_without_server_link(self):
+        _, report = self.scan(self.page(["a", "b"], 3), self.page(["c"], 3))
+        self.assertFalse(report["error"])
+        self.assertEqual(self.session.post.call_args_list[1].kwargs["params"]["page"], 1)
+
+    def test_refuses_unexpected_next_destination(self):
+        _, report = self.scan(self.page(["a", "b"], 3, "https://example.org/"))
+        self.assertIn("destination", report["error"])
+        self.assertEqual(self.session.post.call_count, 1)
+
+    def test_failed_second_page_keeps_first_page_and_stops(self):
+        failed = requests.Response()
+        failed.status_code = 412
+        failed.url = SEARCH_URL + "?page=1"
+        failed.headers["Content-Type"] = "text/html; charset=utf-8"
+        failed._content = b"private response"
+        rows, report = self.scan(self.page(["a", "b"], 3), failed)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(report["reported_total"], 3)
+        self.assertIn("HTTP 412 on page 2 (numbered page, HTML response)", report["error"])
+        self.assertNotIn("private", report["error"])
+        self.assertEqual(self.session.post.call_count, 2)
+
+    def test_short_page_does_not_prove_completeness(self):
+        _, report = self.scan(self.page(["a"], 3))
+        self.assertIn("1 of 3", report["error"])
+
+    def test_repeated_or_missing_ids_do_not_prove_completeness(self):
+        for last in (["b", "c"], ["", "c"]):
+            with self.subTest(last=last):
+                _, report = self.scan(self.page(["a", "b"], 4), self.page(last, 4))
+                self.assertIn("job ID", report["error"])
+
+    def test_repeated_link_stops_without_requesting_it_twice(self):
+        _, report = self.scan(self.page(["a", "b"], 3, SEARCH_URL))
+        self.assertIn("repeated pagination link", report["error"])
+        self.assertEqual(self.session.post.call_count, 1)
+
+    def test_changing_total_is_reported(self):
+        _, report = self.scan(self.page(["a", "b"], 3), self.page(["c", "d"], 4))
+        self.assertIn("count changed", report["error"])
+
+    def test_page_cap_requires_evidence_of_completion(self):
+        with patch("scan_jobroom.MAX_PAGES_PER_QUERY", 1):
+            _, report = self.scan(self.page(["a", "b"]))
+        self.assertIn("limit", report["error"])
 
 
 if __name__ == '__main__':
