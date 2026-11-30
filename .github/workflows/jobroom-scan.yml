@@ -41,17 +41,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
-            since="$(date -u -d '2 days ago' +%Y-%m-%dT%H:%M:%SZ)"
-            if ! gh api --paginate \
-              "repos/${GITHUB_REPOSITORY}/issues?state=all&sort=created&direction=desc&per_page=100&since=$since" \
-              --jq '.[]' | jq -s '.' > issues.json; then
-              printf '[]' > issues.json
-              echo '::warning::Issue history unavailable; attempt a fresh scan.'
-              echo 'Issue history unavailable; attempt a fresh scan.' >> "$GITHUB_STEP_SUMMARY"
-            fi
-          else
-            printf '[]' > issues.json
+          set -o pipefail
+          since="$(date -u -d '8 days ago' +%Y-%m-%dT%H:%M:%SZ)"
+          if ! gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/issues?state=all&sort=created&direction=desc&per_page=100&since=$since" \
+            --jq '.[] | select(.pull_request == null) | {number, title, body, created_at, user: {login: .user.login}}' | jq -s '.' > issues.json; then
+            printf 'null' > issues.json
+            echo '::warning::Issue history unavailable; a fresh scan can run but continuity cannot be confirmed.'
           fi
           python jobroom_health.py guard --issues issues.json --event "$GITHUB_EVENT_NAME"
       - name: Install dependency
@@ -83,7 +79,7 @@ jobs:
           import json
           import os
           from pathlib import Path
-          from jobroom_health import assess_report
+          from jobroom_health import assess_report, check_incremental_coverage
 
           exit_code = os.environ.get('SCANNER_EXIT_CODE', '')
           scan_day = os.environ['SCAN_DAY']
@@ -96,6 +92,24 @@ jobs:
           report = read_json('results/scan_report.json')
           shortlist = read_json('results/shortlist.json')
           health, reasons = assess_report(report, shortlist, exit_code, scan_day)
+          coverage, coverage_errors = check_incremental_coverage(report, read_json('issues.json'), scan_day)
+          if isinstance(shortlist, list):
+              job_ids = [job.get('id') for job in shortlist if isinstance(job, dict)]
+              if (len(job_ids) != len(shortlist) or any(not isinstance(i, str) or not i or len(i) > 100 or not all(ch.isalnum() or ch in '-_' for ch in i) for i in job_ids)):
+                  coverage_errors.append('Incomplete or invalid shortlist ID index')
+                  job_ids = []
+              elif len(set(job_ids)) != len(job_ids):
+                  coverage_errors.append('Duplicate IDs in shortlist index')
+          else:
+              job_ids = []
+          index = ' '.join(job_ids)
+          if len(index) > 44000:
+              coverage_errors.append('Complete shortlist ID index exceeds the issue body limit')
+              index = ''
+          if coverage_errors:
+              reasons.extend(coverage_errors)
+              if health == 'success':
+                  health = 'partial'
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
               out.write(f'health={health}\n')
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
@@ -107,6 +121,8 @@ jobs:
               f'<!-- jobroom-scan:date={scan_day};status={health} -->',
               f'- Scan date (Europe/Paris): {scan_day}',
               f'- Scan health: {health}',
+              f"- Coverage: nationwide public listings, rolling 7-day search. Conservative Paris dates: {coverage['start']} through {coverage['end']}.",
+              f"- Previous healthy issue: {coverage['previous_issue']} (Paris date: {coverage['previous_day']})",
               f'- Workflow run: ${{ github.run_id }}',
               f'- Scanner exit code: {exit_code}',
               f'- Health diagnostics: {"; ".join(reasons) or "All queries and details completed."}',
@@ -124,6 +140,10 @@ jobs:
                   f"- Status counts: `{json.dumps(report.get('status_counts'), ensure_ascii=False)}`",
                   f"- Language counts: `{json.dumps(report.get('language_counts'), ensure_ascii=False)}`",
                   '',
+                  '## Complete shortlist ID index',
+                  f"All {len(job_ids)} shortlisted IDs. Resolve each using https://www.job-room.ch/job-search/{{id}}.",
+                  index,
+                  '',
                   '## Query diagnostics',
                   '',
               ]
@@ -138,7 +158,7 @@ jobs:
 
           if isinstance(shortlist, list):
               jobs = [job for job in shortlist if isinstance(job, dict)][:40]
-              lines += ['', '## Top automatic matches', '']
+              lines += ['', f'## Automatic match preview ({len(jobs)} of {len(shortlist)})', '']
               for i, job in enumerate(jobs, 1):
                   url = str(job.get('best_application_url') or job.get('jobroom_detail_url') or '')
                   title = str(job.get('title') or 'Untitled')

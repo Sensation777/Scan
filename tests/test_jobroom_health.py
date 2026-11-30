@@ -136,6 +136,94 @@ class ReportHealthTests(unittest.TestCase):
                 self.assertEqual(jobroom_health.assess_report(self.valid_report(), [], 0, day)[0], "failure")
 
 
+class IncrementalCoverageTests(unittest.TestCase):
+    day = "2026-11-30"
+
+    def report(self):
+        from scan_jobroom import QUERIES
+        return {"started_at_utc": "2026-11-30T09:30:00Z", "generated_at_utc": "2026-11-30T09:40:00Z",
+                "api": {"online_since_days": 7},
+                "queries": [{"query": name, "reported_total": 0, "downloaded_rows": 0}
+                            for name in QUERIES]}
+
+    def issue(self, created="2026-11-25T17:13:59Z", number=139):
+        day = jobroom_health.paris_day(created)
+        return {"title": "Job-Room scan result 45661422323", "number": number,
+                "user": {"login": "github-actions[bot]"}, "created_at": created,
+                "body": f"# Job-Room scan result\n\n<!-- jobroom-scan:date={day};status=success -->\n- Scan health: success\n\n## Counts"}
+
+    def test_legacy_result_and_latest_anchor(self):
+        first = self.issue("2026-11-23T23:00:00Z", 138)
+        cutoff = self.issue("2026-11-30T09:40:01Z", 140)
+        coverage, reasons = jobroom_health.check_incremental_coverage(
+            self.report(), [cutoff, self.issue(), first], self.day)
+        self.assertEqual(reasons, [])
+        self.assertEqual(coverage, {"start": "2026-11-24", "end": self.day,
+                                    "previous_issue": 139, "previous_day": "2026-11-25"})
+        self.assertFalse(jobroom_health.check_incremental_coverage(self.report(), [first], self.day)[1])
+
+    def test_gap_unknown_history_and_untrusted_anchors(self):
+        issue = self.issue()
+        cases = (None, [], [self.issue("2026-11-23T22:59:59Z")],
+                 [self.issue("2026-11-30T09:30:01Z")],
+                 [dict(issue, number=0)], [dict(issue, user={"login": "other"})],
+                 [dict(issue, pull_request={})], [dict(issue, title="Job-Room scan diagnostic 451")],
+                 [dict(issue, created_at="2026-11-26T17:00:00Z")],
+                 [dict(issue, body=issue["body"].replace("health: success", "health: partial"))])
+        for history in cases:
+            with self.subTest(history=history):
+                self.assertTrue(jobroom_health.check_incremental_coverage(self.report(), history, self.day)[1])
+
+    def test_real_seven_day_setting_and_report_day_required(self):
+        for days in (None, True, 0, "7", 7.0, 30):
+            report = self.report()
+            report["api"]["online_since_days"] = days
+            with self.subTest(days=days):
+                self.assertTrue(jobroom_health.check_incremental_coverage(report, [self.issue()], self.day)[1])
+        self.assertTrue(jobroom_health.check_incremental_coverage(self.report(), [self.issue()], "2026-11-29")[1])
+        for started in (None, "2026-11-29T22:59:59Z", "2026-11-30T09:40:01Z"):
+            with self.subTest(started=started):
+                report = dict(self.report(), started_at_utc=started)
+                self.assertTrue(jobroom_health.check_incremental_coverage(report, [self.issue()], self.day)[1])
+        anchor = self.issue("2026-11-30T09:30:00Z")
+        self.assertFalse(jobroom_health.check_incremental_coverage(self.report(), [anchor], self.day)[1])
+
+    def test_missing_scan_report_needs_no_scanner_import(self):
+        with patch.dict("sys.modules", {"scan_jobroom": None}):
+            for report in (None, {}, {"api": {"online_since_days": 0}}):
+                with self.subTest(report=report):
+                    self.assertTrue(jobroom_health.check_incremental_coverage(report, [], self.day)[1])
+
+    def test_anchor_status_must_be_in_header(self):
+        issue = self.issue()
+        body = issue["body"]
+        for untrusted in (body.replace("- Scan health: success", ""),
+                          body.replace("- Scan health: success", "## Listing\n- Scan health: success"),
+                          "## Listing\n" + body):
+            with self.subTest(body=untrusted):
+                self.assertTrue(jobroom_health.check_incremental_coverage(
+                    self.report(), [dict(issue, body=untrusted)], self.day)[1])
+
+    def test_all_keywords_once_with_known_equal_counts(self):
+        for change in ("missing", "duplicate", "extra", "unknown", "boolean", "mismatch"):
+            report = self.report()
+            queries = report["queries"]
+            if change == "missing":
+                queries.pop()
+            elif change == "duplicate":
+                queries[-1] = queries[0]
+            elif change == "extra":
+                queries.append(dict(queries[0], query="unexpected"))
+            elif change == "unknown":
+                queries[0]["reported_total"] = None
+            elif change == "boolean":
+                queries[0]["downloaded_rows"] = False
+            else:
+                queries[0]["reported_total"] = 1
+            with self.subTest(change=change):
+                self.assertTrue(jobroom_health.check_incremental_coverage(report, [self.issue()], self.day)[1])
+
+
 class GuardTests(unittest.TestCase):
     now = "2026-10-22T08:45:00Z"
 
@@ -144,7 +232,7 @@ class GuardTests(unittest.TestCase):
             "title": "Job-Room scan result 123456",
             "user": {"login": "github-actions[bot]"},
             "created_at": "2026-10-22T06:21:00Z",
-            "body": "<!-- jobroom-scan:date=2026-10-22;status=success -->\nA valid report.",
+            "body": "<!-- jobroom-scan:date=2026-10-22;status=success -->\n- Scan health: success\n\n## Counts",
         }
 
     def decide(self, issues, event="schedule", now=None):
@@ -155,6 +243,16 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(run)
         self.assertEqual(day, "2026-10-22")
         self.assertIn("successful scan", reason)
+
+    def test_quoted_or_contradictory_health_does_not_skip(self):
+        issue = self.issue()
+        body = issue["body"]
+        for untrusted in ("## Jobs\n" + body,
+                          body.replace("- Scan health: success", ""),
+                          body.replace("- Scan health: success", "- Scan health: partial\n- Scan health: success"),
+                          body.replace("- Scan health: success", "## Jobs\n- Scan health: success")):
+            with self.subTest(body=untrusted):
+                self.assertTrue(self.decide([dict(issue, body=untrusted)])[0])
 
     def test_non_schedule_always_runs(self):
         for event in ["workflow_dispatch", "push", "pull_request"]:

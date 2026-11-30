@@ -21,6 +21,20 @@ and remain eligible for the next scheduled retry. Missing reports, scanner
 crashes, API errors and unexpected response structures cannot count as healthy
 empty results. A valid empty API result can still be successful.
 
+## Search coverage
+
+The daily job searches all 31 configured keywords nationwide using the public
+Job-Room seven-day filter. It uses the public site's 20-row pages and carries
+the original sort order to each subsequent page. The issue lists the conservative
+Paris date range (today and six preceding days), the previous healthy issue,
+and counts for every keyword. It includes the IDs of all shortlisted jobs before
+the 40-job preview.
+
+A result needs exact per-keyword totals, successful detail lookups, and a
+trusted healthy scan within the seven-day window. A gap in the history, a
+rejected page, or an unknown count produces a diagnostic. A seven-day result
+does not certify a 30-day search or postings that went offline between runs.
+
 ## Offline regression tests
 
 Use Python 3.12 (and `tzdata` on platforms without an IANA timezone database):

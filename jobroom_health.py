@@ -7,7 +7,7 @@ list and the scanner's local JSON artifacts.
 from __future__ import annotations
 
 import argparse
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -143,6 +143,89 @@ def assess_report(
     return "success", []
 
 
+def _has_success_header(body: Any, day: str) -> bool:
+    """Trust only the publisher's header before the first report section."""
+    if not isinstance(body, str):
+        return False
+    header = re.split(r"^##(?:[ \t]+|$)", body, maxsplit=1, flags=re.MULTILINE)[0].splitlines()
+    markers = [line for line in header if line.startswith("<!-- jobroom-scan:")]
+    statuses = [line for line in header if line.startswith("- Scan health:")]
+    return (markers == [f"<!-- jobroom-scan:date={day};status=success -->"]
+            and statuses == ["- Scan health: success"])
+
+
+def check_incremental_coverage(report: Any, issues: Any, expected_day: Any) -> tuple[dict, list[str]]:
+    """Check seven Paris calendar days against the latest trusted prior result."""
+    coverage = {"start": None, "end": None, "previous_issue": None, "previous_day": None}
+    try:
+        end = date.fromisoformat(_scan_day(expected_day))
+        start = end - timedelta(days=6)
+    except (TypeError, ValueError, OverflowError):
+        return coverage, ["Incremental coverage requires a valid Paris scan date"]
+    coverage.update(start=start.isoformat(), end=end.isoformat())
+
+    if not isinstance(report, dict):
+        return coverage, ["Incremental coverage requires a scan report"]
+    api = report.get("api")
+    days = api.get("online_since_days") if isinstance(api, dict) else None
+    if not _count(days) or days != 7:
+        return coverage, ["Incremental coverage requires online_since_days=7"]
+    try:
+        started = _timestamp(report.get("started_at_utc"))
+        generated = _timestamp(report.get("generated_at_utc"))
+        if (started > generated or paris_day(started) != coverage["end"]
+                or paris_day(generated) != coverage["end"]):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        return coverage, ["Report timestamp does not establish coverage for the scan date"]
+
+    queries = report.get("queries")
+    if not isinstance(queries, list):
+        return coverage, ["Incremental coverage requires per-query counts"]
+    names = []
+    for query in queries:
+        if not isinstance(query, dict) or not isinstance(query.get("query"), str):
+            return coverage, ["Invalid query in seven-day coverage report"]
+        name = query["query"]
+        names.append(name)
+        total = query.get("reported_total")
+        downloaded = query.get("downloaded_rows")
+        if not _count(total) or not _count(downloaded) or downloaded != total:
+            return coverage, [f"Seven-day coverage count is missing or inconsistent for {name!r}"]
+    # Collect diagnostics even if dependency installation failed before the scanner ran.
+    from scan_jobroom import QUERIES
+
+    if sorted(names) != sorted(QUERIES):
+        return coverage, ["Seven-day coverage requires every configured national query exactly once"]
+
+    if not isinstance(issues, list):
+        return coverage, ["Prior Job-Room result history is unavailable"]
+    latest = None
+    for issue in issues:
+        if not isinstance(issue, dict) or "pull_request" in issue:
+            continue
+        title = issue.get("title")
+        author = issue.get("user")
+        body = issue.get("body")
+        if not (isinstance(title, str) and ISSUE_TITLE.fullmatch(title)
+                and isinstance(author, dict) and author.get("login") == "github-actions[bot]"
+                and isinstance(body, str) and _count(issue.get("number"), minimum=1)):
+            continue
+        try:
+            created = _timestamp(issue.get("created_at"))
+            day = paris_day(created)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if created > started or day < coverage["start"] or not _has_success_header(body, day):
+            continue
+        if latest is None or created > latest:
+            latest = created
+            coverage.update(previous_issue=issue["number"], previous_day=day)
+    if latest is None:
+        return coverage, ["No trusted healthy result overlaps the seven-day national search window"]
+    return coverage, []
+
+
 def guard_decision(
     issues: Any, event: str, now: datetime | str | None = None
 ) -> tuple[bool, str, str]:
@@ -154,7 +237,6 @@ def guard_decision(
     if not isinstance(issues, list):
         return True, today, "Issue history is not a flat list; run a scan to recover."
 
-    marker = f"<!-- jobroom-scan:date={today};status=success -->"
     for issue in issues:
         if not isinstance(issue, dict) or "pull_request" in issue:
             continue
@@ -165,7 +247,7 @@ def guard_decision(
         if not isinstance(author, dict) or author.get("login") != "github-actions[bot]":
             continue
         body = issue.get("body")
-        if not isinstance(body, str) or marker not in body:
+        if not _has_success_header(body, today):
             continue
         try:
             created = _timestamp(issue.get("created_at"))
