@@ -59,6 +59,17 @@ class ReportHealthTests(unittest.TestCase):
         self.assertEqual(self.assess(), ("success", []))
         self.assertEqual(self.assess(exit_code="0"), ("success", []))
 
+    def test_reported_query_totals_must_be_accounted_for(self):
+        for total, downloaded, expected in (
+            (0, 0, "success"), (131, 131, "success"), (131, 100, "partial"),
+            (100, 101, "partial"), (3, None, "failure"), (-1, 0, "failure"),
+            (3, True, "failure"), ("3", 3, "failure"),
+        ):
+            with self.subTest(total=total, downloaded=downloaded):
+                report = self.valid_report()
+                report["queries"][0].update(reported_total=total, downloaded_rows=downloaded)
+                self.assertEqual(self.assess(report)[0], expected)
+
     def test_nonempty_shortlist_succeeds(self):
         report = self.valid_report()
         report["shortlist_count"] = 1

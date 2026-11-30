@@ -115,6 +115,15 @@ def assess_report(
             elif error:
                 partial.append(f"Query {index + 1} ({name!r}) failed: {error}")
 
+            total = query.get("reported_total")
+            if total is not None:
+                downloaded = query.get("downloaded_rows")
+                if not _count(total) or not _count(downloaded):
+                    failures.append(f"Query {index + 1} has invalid reported or downloaded counts")
+                elif total != downloaded and not error:
+                    partial.append(f"Query {index + 1} ({name!r}) returned {downloaded} of {total} jobs")
+
+
     detail_error_count = report.get("detail_error_count")
     if not _count(detail_error_count):
         failures.append("detail_error_count must be a nonnegative integer")
