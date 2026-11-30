@@ -145,6 +145,22 @@ class SearchPaginationTests(unittest.TestCase):
         self.assertNotIn("private", report["error"])
         self.assertEqual(self.session.post.call_count, 2)
 
+    def test_problem_json_reports_only_recognized_categories(self):
+        denied = requests.Response()
+        denied.status_code = 412
+        denied.url = SEARCH_URL
+        denied.headers["Content-Type"] = "application/problem+json"
+        for body, expected in (
+            (b'{"title":"Precondition failed","detail":"Human verification required: private"}', "human verification"),
+            (b'{"message":"private"}', "no specific cause identified"),
+            (b'not json private', "HTTP 412"),
+        ):
+            with self.subTest(body=body):
+                denied._content = body
+                _, report = self.scan(self.page(["a", "b"], 3), denied)
+                self.assertIn(expected, report["error"])
+                self.assertNotIn("private", report["error"])
+
     def test_short_page_does_not_prove_completeness(self):
         _, report = self.scan(self.page(["a"], 3))
         self.assertIn("1 of 3", report["error"])

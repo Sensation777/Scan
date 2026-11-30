@@ -295,6 +295,30 @@ def search_http_error(response: requests.Response, page_number: int, used_link: 
     }
     route = "server next link" if used_link else "numbered page"
     message = f"HTTP {response.status_code} on page {page_number} ({route}, {kinds.get(media_type, 'other/unspecified')} response)"
+    if media_type == "application/problem+json":
+        try:
+            problem = response.json()
+        except ValueError:
+            problem = None
+        if isinstance(problem, dict):
+            fields = ("type", "title", "detail", "message", "errorKey", "code", "reason")
+            description = " ".join(problem[key][:2048].lower() for key in fields if isinstance(problem.get(key), str))
+            markers = (
+                (("captcha", "human verification"), "human verification"),
+                (("authentication", "not authenticated", "login required", "sign in"), "authentication"),
+                (("forbidden", "access denied", "restricted access"), "access restrictions"),
+                (("if-match", "if-unmodified-since", "etag"), "a conditional request header"),
+                (("rate limit", "too many requests", "retry later"), "a request limit"),
+                (("page size", "pagination", "page limit", "result limit"), "a pagination limit"),
+                (("maintenance", "temporarily unavailable"), "temporary unavailability"),
+            )
+            labels = [label for words, label in markers if any(word in description for word in words)]
+            if labels:
+                message += "; problem mentions " + ", ".join(labels)
+            elif problem.get("title") == "Precondition Failed" and problem.get("message") == "error.http.412":
+                message += "; generic Precondition Failed (error.http.412), no recognized cause"
+            else:
+                message += "; no specific cause identified in problem fields"
     request_id = response.headers.get("X-Request-ID", "")
     if re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", request_id):
         message += f", request ID {request_id}"
