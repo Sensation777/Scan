@@ -17,7 +17,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 import requests
 
@@ -259,16 +259,29 @@ def listed_job_id(item: dict[str, Any]) -> str:
     return str(job.get("id") or job.get("stellennummerEgov") or "")
 
 
-def next_search_url(response: requests.Response) -> str | None:
+def next_search_url(response: requests.Response, expected_page: int) -> str | None:
     link = response.links.get("next")
     if link is None:
         return None
     target = urljoin(response.url, link["url"])
     parts = urlsplit(target)
     expected = urlsplit(SEARCH_URL)
-    if (parts.scheme, parts.netloc, parts.path) != (expected.scheme, expected.netloc, expected.path) or parts.fragment:
-        raise ValueError("Unexpected destination in Job-Room pagination link")
-    return target
+    if (parts.scheme, parts.netloc, parts.path) == (expected.scheme, expected.netloc, expected.path) and not parts.fragment:
+        return target
+
+    # Reverse proxies can put a different path or origin in Link. Use only
+    # advertised pagination metadata on the original public search endpoint.
+    query = parse_qs(parts.query, keep_blank_values=True)
+    if query.get("page") != [str(expected_page)] or query.get("size", [str(PAGE_SIZE)]) != [str(PAGE_SIZE)]:
+        raise ValueError("Unexpected destination without the expected page and size in Job-Room pagination link")
+    params = [("page", str(expected_page)), ("size", str(PAGE_SIZE))]
+    for sort in query.get("sort", []):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:,(?:asc|desc))?", sort, re.I):
+            raise ValueError("Invalid sort in Job-Room pagination link")
+        params.append(("sort", sort))
+    if query.get("_ng") == ["ZW4="]:
+        params.append(("_ng", "ZW4="))
+    return SEARCH_URL + "?" + urlencode(params)
 
 
 def search_http_error(response: requests.Response, page_number: int, used_link: bool) -> str:
@@ -334,7 +347,7 @@ def search_query(session: requests.Session, query: str) -> tuple[list[dict[str, 
                 if len(rows) > reported_total:
                     raise ValueError(f"Received more jobs than the reported {reported_total}")
 
-            next_url = next_search_url(response)
+            next_url = next_search_url(response, page + 1)
             if next_url in seen_urls:
                 raise ValueError("Job-Room returned a repeated pagination link")
             if not page_rows or (not next_url and len(page_rows) < PAGE_SIZE):

@@ -107,6 +107,21 @@ class SearchPaginationTests(unittest.TestCase):
         self.assertEqual(second.kwargs["json"], first.kwargs["json"])
         self.assertIs(first.kwargs["json"]["displayRestricted"], False)
 
+    def test_gateway_link_uses_only_paging_metadata_on_public_endpoint(self):
+        issued_link = "https://upstream.invalid/api/_search?page=1&size=2&sort=date_desc&displayRestricted=true"
+        _, report = self.scan(self.page(["a", "b"], 3, issued_link), self.page(["c"], 3))
+        first, second = self.session.post.call_args_list
+        self.assertFalse(report["error"])
+        self.assertEqual(second.args, (SEARCH_URL + "?page=1&size=2&sort=date_desc",))
+        self.assertEqual(first.kwargs["json"], second.kwargs["json"])
+        self.assertFalse(second.kwargs["json"]["displayRestricted"])
+
+    def test_gateway_page_cannot_skip_results_or_change_page_size(self):
+        for query in ("page=2&size=2", "page=1&size=1", "page=1&page=2"):
+            with self.subTest(query=query):
+                _, report = self.scan(self.page(["a", "b"], 3, "https://upstream.invalid/?" + query))
+                self.assertIn("expected page and size", report["error"])
+
     def test_numbered_fallback_without_server_link(self):
         _, report = self.scan(self.page(["a", "b"], 3), self.page(["c"], 3))
         self.assertFalse(report["error"])
