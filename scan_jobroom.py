@@ -25,9 +25,10 @@ BASE_URL = "https://www.job-room.ch"
 SEARCH_URL = BASE_URL + "/jobadservice/api/jobAdvertisements/_search"
 DETAIL_URL = BASE_URL + "/jobadservice/api/jobAdvertisements/{job_id}"
 RESULTS_DIR = Path("results")
-ONLINE_SINCE_DAYS = 30
-PAGE_SIZE = 100
-MAX_PAGES_PER_QUERY = 5
+ONLINE_SINCE_DAYS = 7
+# Match the public job-search UI. Keep the existing 500-row safety budget.
+PAGE_SIZE = 20
+MAX_PAGES_PER_QUERY = 500 // PAGE_SIZE
 REQUEST_TIMEOUT = 40
 
 # Search title families and content families in English, German, and French.
@@ -265,22 +266,16 @@ def next_search_url(response: requests.Response, expected_page: int) -> str | No
         return None
     target = urljoin(response.url, link["url"])
     parts = urlsplit(target)
-    expected = urlsplit(SEARCH_URL)
-    if (parts.scheme, parts.netloc, parts.path) == (expected.scheme, expected.netloc, expected.path) and not parts.fragment:
-        return target
-
-    # Reverse proxies can put a different path or origin in Link. Use only
-    # advertised pagination metadata on the original public search endpoint.
+    # A pagination link can point to the gateway's internal path and omit sort.
+    # Use its page number, keeping the public UI's original sort and language.
+    if target == response.url:
+        raise ValueError("Job-Room returned a repeated pagination link")
     query = parse_qs(parts.query, keep_blank_values=True)
     if query.get("page") != [str(expected_page)] or query.get("size", [str(PAGE_SIZE)]) != [str(PAGE_SIZE)]:
         raise ValueError("Unexpected destination without the expected page and size in Job-Room pagination link")
-    params = [("page", str(expected_page)), ("size", str(PAGE_SIZE))]
-    for sort in query.get("sort", []):
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:,(?:asc|desc))?", sort, re.I):
-            raise ValueError("Invalid sort in Job-Room pagination link")
-        params.append(("sort", sort))
-    if query.get("_ng") == ["ZW4="]:
-        params.append(("_ng", "ZW4="))
+    if query.get("sort", ["date_desc"]) != ["date_desc"]:
+        raise ValueError("Job-Room pagination link changed the search order")
+    params = {"page": expected_page, "size": PAGE_SIZE, "sort": "date_desc", "_ng": "ZW4="}
     return SEARCH_URL + "?" + urlencode(params)
 
 
@@ -310,6 +305,7 @@ def search_http_error(response: requests.Response, page_number: int, used_link: 
                 (("if-match", "if-unmodified-since", "etag"), "a conditional request header"),
                 (("rate limit", "too many requests", "retry later"), "a request limit"),
                 (("page size", "pagination", "page limit", "result limit"), "a pagination limit"),
+                (("please make use of provided filters to narrow your search result",), "a request to narrow the search filters"),
                 (("maintenance", "temporarily unavailable"), "temporary unavailability"),
             )
             labels = [label for words, label in markers if any(word in description for word in words)]
@@ -380,7 +376,7 @@ def search_query(session: requests.Session, query: str) -> tuple[list[dict[str, 
                 if next_url:
                     raise ValueError("Empty search page still advertises a next page")
                 break
-            time.sleep(0.15)
+            time.sleep(0.35)
         except requests.HTTPError as exc:
             if exc.response is not None:
                 error = search_http_error(exc.response, page + 1, next_url is not None)
@@ -434,6 +430,7 @@ def write_csv(path: Path, jobs: list[dict[str, Any]]) -> None:
 
 
 def main() -> None:
+    started_at_utc = datetime.now(timezone.utc).isoformat()
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     session = requests.Session()
     session.headers.update(HEADERS)
@@ -490,6 +487,7 @@ def main() -> None:
     ]
 
     report = {
+        "started_at_utc": started_at_utc,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "api": {
             "search_url": SEARCH_URL,

@@ -1,4 +1,5 @@
 import unittest
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import Mock, patch
 
 import requests
@@ -16,6 +17,23 @@ def response(payload):
 
 
 class ScannerErrorTests(unittest.TestCase):
+    def test_public_ui_pagination_handles_more_than_five_pages(self):
+        session = Mock()
+        jobs = [{"id": str(n)} for n in range(107)]
+        pages = []
+        for offset in range(0, len(jobs), 20):
+            page = response(jobs[offset:offset + 20])
+            page.headers["X-Total-Count"] = str(len(jobs))
+            pages.append(page)
+        session.post.side_effect = pages
+        with patch("scan_jobroom.time.sleep"):
+            rows, report = search_query(session, "data engineer")
+        self.assertFalse(report["error"])
+        self.assertEqual(rows, jobs)
+        for index, call in enumerate(session.post.call_args_list):
+            self.assertEqual(call.kwargs["params"]["page"], index)
+            self.assertEqual(call.kwargs["params"]["size"], 20)
+
     def test_empty_search_is_valid(self):
         self.assertEqual(unpack_search_response(response([])), ([], None))
 
@@ -102,7 +120,9 @@ class SearchPaginationTests(unittest.TestCase):
         _, report = self.scan(self.page(["a"], 3, "?page=1&size=2&sort=date_desc"), self.page(["b", "c"], 3, url=target))
         first, second = self.session.post.call_args_list
         self.assertFalse(report["error"])
-        self.assertEqual(second.args, (target,))
+        self.assertEqual(second.args[0].split("?")[0], SEARCH_URL)
+        self.assertEqual(parse_qs(urlsplit(second.args[0]).query),
+                         {"page": ["1"], "size": ["2"], "sort": ["date_desc"], "_ng": ["ZW4="]})
         self.assertIsNone(second.kwargs["params"])
         self.assertEqual(second.kwargs["json"], first.kwargs["json"])
         self.assertIs(first.kwargs["json"]["displayRestricted"], False)
@@ -112,9 +132,23 @@ class SearchPaginationTests(unittest.TestCase):
         _, report = self.scan(self.page(["a", "b"], 3, issued_link), self.page(["c"], 3))
         first, second = self.session.post.call_args_list
         self.assertFalse(report["error"])
-        self.assertEqual(second.args, (SEARCH_URL + "?page=1&size=2&sort=date_desc",))
+        self.assertEqual(second.args[0].split("?")[0], SEARCH_URL)
+        self.assertEqual(parse_qs(urlsplit(second.args[0]).query),
+                         {"page": ["1"], "size": ["2"], "sort": ["date_desc"], "_ng": ["ZW4="]})
         self.assertEqual(first.kwargs["json"], second.kwargs["json"])
         self.assertFalse(second.kwargs["json"]["displayRestricted"])
+
+    def test_gateway_link_without_sort_keeps_original_order_and_language(self):
+        _, report = self.scan(self.page(["a", "b"], 3, "/api/_search/jobs?page=1&size=2"), self.page(["c"], 3))
+        self.assertFalse(report["error"])
+        next_query = parse_qs(urlsplit(self.session.post.call_args_list[1].args[0]).query)
+        self.assertEqual(next_query["sort"], ["date_desc"])
+        self.assertEqual(next_query["_ng"], ["ZW4="])
+
+    def test_changed_sort_remains_partial(self):
+        _, report = self.scan(self.page(["a", "b"], 3, "?page=1&size=2&sort=score"))
+        self.assertIn("changed the search order", report["error"])
+        self.assertEqual(self.session.post.call_count, 1)
 
     def test_gateway_page_cannot_skip_results_or_change_page_size(self):
         for query in ("page=2&size=2", "page=1&size=1", "page=1&page=2"):
@@ -152,6 +186,7 @@ class SearchPaginationTests(unittest.TestCase):
         denied.headers["Content-Type"] = "application/problem+json"
         for body, expected in (
             (b'{"title":"Precondition failed","detail":"Human verification required: private"}', "human verification"),
+            (b'{"title":"Invalid Search Parameters","message":"Please make use of provided filters to narrow your search result."}', "a request to narrow the search filters"),
             (b'{"message":"private"}', "no specific cause identified"),
             (b'not json private', "HTTP 412"),
         ):
