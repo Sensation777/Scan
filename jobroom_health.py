@@ -259,6 +259,24 @@ def guard_decision(
     return True, today, f"No trusted successful scan issue for {today} (Europe/Paris); run the scan."
 
 
+def recovery_guard(issues: Any, payload: dict, owner: str, now: datetime) -> tuple[bool, str, str, int | None]:
+    """Only an issue opened by the owner for the current Paris day may request a scan."""
+    today = paris_day(now)
+    issue = payload.get("issue", {})
+    if (payload.get("action") == "opened" and isinstance(issue, dict)
+            and "pull_request" not in issue and issue.get("title") == f"Job-Room scan request {today}"
+            and isinstance(issue.get("user"), dict) and owner and issue["user"].get("login") == owner
+            and _count(issue.get("number"), minimum=1)):
+        try:
+            created = _timestamp(issue.get("created_at"))
+        except (TypeError, ValueError, OverflowError):
+            created = None
+        if created is not None and created <= now and paris_day(created) == today:
+            run, day, reason = guard_decision(issues, "schedule", now)
+            return run, day, reason, issue["number"]
+    return False, today, "Ignoring an invalid or stale recovery request.", None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -269,15 +287,24 @@ def main(argv: list[str] | None = None) -> int:
 
     issues: Any = []
     read_error = ""
-    if args.event == "schedule":
+    if args.event in {"schedule", "issues"}:
         try:
             issues = json.loads(args.issues.read_text(encoding="utf-8-sig"))
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             read_error = f"Could not read issue history ({type(exc).__name__}); run the scan."
-    should_run, day, reason = guard_decision(issues, args.event)
-    if read_error:
+    request_number = None
+    if args.event == "issues":
+        payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+        should_run, day, reason, request_number = recovery_guard(
+            issues, payload, os.environ["GITHUB_REPOSITORY_OWNER"], datetime.now(timezone.utc)
+        )
+    else:
+        should_run, day, reason = guard_decision(issues, args.event)
+    if read_error and should_run:
         reason = read_error
     output = f"should_run={str(should_run).lower()}\nscan_day={day}\n"
+    if request_number is not None:
+        output += f"request_number={request_number}\n"
     output_path = os.environ.get("GITHUB_OUTPUT")
     if output_path:
         with Path(output_path).open("a", encoding="utf-8") as handle:

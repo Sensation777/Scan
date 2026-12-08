@@ -2,6 +2,8 @@ name: Daily Job-Room scan
 
 on:
   workflow_dispatch:
+  issues:
+    types: [opened]
   schedule:
     # Start early: recent scheduled runs were created several hours late.
     # UTC 00:17/02:17 provide headroom before the 10:45 Europe/Paris report.
@@ -18,16 +20,21 @@ on:
       - 'tests/**'
       - '.github/workflows/jobroom-scan.yml'
 
-concurrency:
-  group: jobroom-scan
-  cancel-in-progress: false
-
 permissions:
   contents: read
   issues: write
 
 jobs:
   scan:
+    if: >-
+      github.event_name != 'issues' ||
+      (github.event.action == 'opened' && !github.event.issue.pull_request &&
+       github.event.issue.user.login == github.repository_owner &&
+       startsWith(github.event.issue.title, 'Job-Room scan request '))
+    concurrency:
+      group: jobroom-scan
+      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -187,6 +194,7 @@ jobs:
           Path('issue_body.md').write_text(body[:60000], encoding='utf-8')
           PY
       - name: Publish diagnostic report as issue
+        id: publish
         if: always() && !cancelled() && steps.report.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -207,5 +215,15 @@ jobs:
             echo "::error::Job-Room scan is ${SCAN_HEALTH:-unavailable}; fallback must retry."
             exit 1
           fi
+
+      - name: Close fulfilled recovery request
+        if: >-
+          success() && steps.guard.outputs.request_number != '' &&
+          (steps.guard.outputs.should_run == 'false' ||
+           (steps.publish.outcome == 'success' && steps.report.outputs.health == 'success'))
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUEST_NUMBER: ${{ steps.guard.outputs.request_number }}
+        run: gh issue close "$REQUEST_NUMBER" --repo "$GITHUB_REPOSITORY"
 
 # Daily freshness and failure reporting: 2026-10-22
