@@ -254,6 +254,60 @@ class GuardTests(unittest.TestCase):
             with self.subTest(body=untrusted):
                 self.assertTrue(self.decide([dict(issue, body=untrusted)])[0])
 
+    def recovery_event(self):
+        return {"action": "opened", "issue": {"number": 42,
+                "created_at": "2026-10-21T22:10:00Z", "user": {"login": "Sensation777"},
+                "title": "Job-Room scan request 2026-10-22"}}
+
+    def test_owner_request_uses_the_existing_daily_guard(self):
+        event = self.recovery_event()
+        now = datetime.fromisoformat(self.now)
+        for history, expected_run in (([], True), (None, True), ([self.issue()], False),
+                ([dict(self.issue(), title="Job-Room scan diagnostic 123456")], True),
+                ([dict(self.issue(), body="- Scan health: partial")], True)):
+            with self.subTest(history=history):
+                run, day, _, number = jobroom_health.recovery_guard(history, event, "Sensation777", now)
+                self.assertEqual((run, day, number), (expected_run, "2026-10-22", 42))
+
+    def test_invalid_request_neither_runs_nor_emits_a_number_to_close(self):
+        event = self.recovery_event()
+        issue = event["issue"]
+        invalid = [
+            dict(event, action="edited"), {"action": "opened"}, dict(event, issue=None),
+            *[dict(event, issue=dict(issue, **change)) for change in (
+                {"user": {"login": "someone-else"}}, {"user": None}, {"pull_request": {}},
+                {"number": True}, {"created_at": "2026-10-21T21:59:00Z"},
+                {"created_at": "2026-10-22T08:46:00Z"}, {"created_at": None},
+                {"title": "Job-Room scan request 2026-10-21"},
+                {"title": issue["title"] + "\n"}, {"title": "Job-Room scan result 123456"})],
+        ]
+        for payload in invalid:
+            with self.subTest(payload=payload):
+                run, _, _, number = jobroom_health.recovery_guard(
+                    [], payload, "Sensation777", datetime.fromisoformat(self.now))
+                self.assertFalse(run)
+                self.assertIsNone(number)
+
+    def test_issue_cli_reads_event_and_history_before_emitting_close_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            event = self.recovery_event()
+            created = datetime.now(timezone.utc)
+            day = jobroom_health.paris_day(created)
+            event["issue"].update(title=f"Job-Room scan request {day}", created_at=created.isoformat())
+            history = [dict(self.issue(), created_at=created.isoformat(),
+                            body=self.issue()["body"].replace("2026-10-22", day))]
+            (root / "issues").write_text(json.dumps(history))
+            (root / "event").write_text(json.dumps(event))
+            with patch.dict(os.environ, {
+                "GITHUB_EVENT_PATH": str(root / "event"), "GITHUB_REPOSITORY_OWNER": "Sensation777",
+                "GITHUB_OUTPUT": str(root / "outputs"), "GITHUB_STEP_SUMMARY": "",
+            }):
+                self.assertEqual(jobroom_health.main(["guard", "--issues", str(root / "issues"),
+                                                      "--event", "issues"]), 0)
+            self.assertEqual((root / "outputs").read_text().splitlines(),
+                             ["should_run=false", f"scan_day={day}", "request_number=42"])
+
     def test_non_schedule_always_runs(self):
         for event in ["workflow_dispatch", "push", "pull_request"]:
             with self.subTest(event=event):
