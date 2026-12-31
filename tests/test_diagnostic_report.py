@@ -72,6 +72,39 @@ class DiagnosticReportTests(unittest.TestCase):
         self.assertIn('id-40', index)
         self.assertIn('preview (40 of 41)', body)
 
+    def test_every_candidate_has_a_summary_even_beyond_preview(self):
+        report = self.valid_report()
+        jobs = [
+            {'id': f'id-{i}', 'title': f'Job {i}', 'company': 'Lab', 'city': 'Bern',
+             'canton': 'BE', 'publication_start': '2026-10-18', 'relevance_score': 6,
+             'best_application_url': f'https://example.org/apply/{i}?a=1&b=2',
+             'description': 'very long description ' * 80}
+            for i in range(79)
+        ]
+        report.update(shortlist_count=79, unique_job_count=79, downloaded_rows_before_dedup=79)
+        report['queries'][0].update(reported_total=79, downloaded_rows=79)
+        outputs, body = self.render(report, jobs)
+        self.assertIn('health=success', outputs)
+        self.assertLessEqual(len(body.encode('utf-8')), 60000)
+        self.assertIn('## Complete shortlist (79 jobs)', body)
+        self.assertIn('preview (40 of 79)', body)
+        rows = [line for line in body.splitlines() if line.startswith('| ') and 'id-' in line]
+        self.assertEqual(len(rows), 79)
+        for i, row in enumerate(rows):
+            self.assertIn(f'| {i+1} | `id-{i}` | Job {i} | Lab | Bern, BE | 2026-10-18 | 6 |', row)
+            self.assertIn(jobs[i]['best_application_url'], row)
+
+    def test_oversized_single_link_cannot_be_a_truncated_success(self):
+        report = self.valid_report()
+        report.update(shortlist_count=1, unique_job_count=1, downloaded_rows_before_dedup=1)
+        report['queries'][0].update(reported_total=1, downloaded_rows=1)
+        job = {'id': 'a', 'apply_form_url': 'https://example.org/' + 'x' * 61000}
+        outputs, body = self.render(report, [job])
+        self.assertIn('health=partial', outputs)
+        self.assertIn('status=partial', body)
+        self.assertNotIn('Scan health: success', body)
+        self.assertIn('Shortlist row 1 exceeds', body)
+
     def test_missing_shortlist_id_keeps_diagnostic(self):
         report = self.valid_report()
         report.update(shortlist_count=1, unique_job_count=1, downloaded_rows_before_dedup=1)
