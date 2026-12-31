@@ -17,6 +17,7 @@ on:
     paths:
       - 'scan_jobroom.py'
       - 'jobroom_health.py'
+      - 'shortlist_report.py'
       - 'tests/**'
       - '.github/workflows/jobroom-scan.yml'
 
@@ -87,6 +88,7 @@ jobs:
           import os
           from pathlib import Path
           from jobroom_health import assess_report, check_incremental_coverage
+          from shortlist_report import render
 
           exit_code = os.environ.get('SCANNER_EXIT_CODE', '')
           scan_day = os.environ['SCAN_DAY']
@@ -117,11 +119,6 @@ jobs:
               reasons.extend(coverage_errors)
               if health == 'success':
                   health = 'partial'
-          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
-              out.write(f'health={health}\n')
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
-              summary.write(f'## Job-Room {scan_day}: {health}\n')
-              summary.write('\n'.join(f'- {reason}' for reason in reasons) + '\n')
           lines = [
               '# Job-Room scan result',
               '',
@@ -163,35 +160,28 @@ jobs:
           else:
               lines += ['## No report file was produced', '']
 
-          if isinstance(shortlist, list):
-              jobs = [job for job in shortlist if isinstance(job, dict)][:40]
-              lines += ['', f'## Automatic match preview ({len(jobs)} of {len(shortlist)})', '']
-              for i, job in enumerate(jobs, 1):
-                  url = str(job.get('best_application_url') or job.get('jobroom_detail_url') or '')
-                  title = str(job.get('title') or 'Untitled')
-                  company = str(job.get('company') or 'Unknown company')
-                  place = ', '.join(str(x) for x in [job.get('city'), job.get('canton')] if x)
-                  matched = job.get('matched_queries')
-                  matched = matched if isinstance(matched, list) else []
-                  date = job.get('publication_start') or ''
-                  score = job.get('relevance_score') or 0
-                  lines += [
-                      f"### {i}. {title} — {company}",
-                      f"- Location: {place}",
-                      f"- Published: {date}",
-                      f"- API status: {job.get('status')}",
-                      f"- Relevance score: {score}",
-                      f"- Apply: {url}",
-                      f"- Job-Room: {job.get('jobroom_detail_url') or ''}",
-                      f"- Matched queries: {', '.join(str(x) for x in matched)}",
-                      f"- Description excerpt: {str(job.get('description') or '')[:900]}",
-                      '',
-                  ]
-
-          log = Path('scan.log').read_text(encoding='utf-8', errors='replace') if Path('scan.log').exists() else ''
-          lines += ['', '## Last scanner log lines', '', '```text', '\n'.join(log.splitlines()[-120:]), '```']
           body = '\n'.join(lines)
-          Path('issue_body.md').write_text(body[:60000], encoding='utf-8')
+          comments = []
+          if health == 'success':
+              try:
+                  body, comments = render(body, shortlist, os.environ.get('GITHUB_RUN_ID', 'local'))
+              except ValueError as error:
+                  reasons.append(str(error))
+                  health = 'partial'
+                  body = body.replace(';status=success -->', ';status=partial -->', 1)
+                  body = body.replace('- Scan health: success', '- Scan health: partial', 1)
+                  body = body.replace('All queries and details completed.', str(error), 1)
+          if health != 'success':
+              log = Path('scan.log').read_text(encoding='utf-8', errors='replace') if Path('scan.log').exists() else ''
+              body += '\n\n## Last scanner log lines\n\n```text\n' + '\n'.join(log.splitlines()[-120:]) + '\n```'
+              body = body[:60000]
+          Path('issue_body.md').write_text(body, encoding='utf-8')
+          Path('issue_comments.json').write_text(json.dumps(comments), encoding='utf-8')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f'health={health}\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              summary.write(f'## Job-Room {scan_day}: {health}\n')
+              summary.write('\n'.join(f'- {reason}' for reason in reasons) + '\n')
           PY
       - name: Publish diagnostic report as issue
         id: publish
@@ -199,20 +189,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SCAN_HEALTH: ${{ steps.report.outputs.health }}
-        run: |
-          if [[ "$SCAN_HEALTH" == "success" ]]; then
-            prefix='Job-Room scan result'
-          else
-            prefix='Job-Room scan diagnostic'
-          fi
-          gh issue create --title "$prefix $GITHUB_RUN_ID" --body-file issue_body.md
+        run: python shortlist_report.py
       - name: Enforce scanner health
         if: always() && !cancelled() && steps.guard.outputs.should_run == 'true'
         env:
           SCAN_HEALTH: ${{ steps.report.outputs.health }}
+          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
         run: |
-          if [[ "$SCAN_HEALTH" != "success" ]]; then
-            echo "::error::Job-Room scan is ${SCAN_HEALTH:-unavailable}; fallback must retry."
+          if [[ "$SCAN_HEALTH" != "success" || "$PUBLISH_OUTCOME" != "success" ]]; then
+            echo "::error::Job-Room scan is ${SCAN_HEALTH:-unavailable}, publication is $PUBLISH_OUTCOME. Retry needed."
             exit 1
           fi
 

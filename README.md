@@ -27,8 +27,30 @@ The daily job searches all 31 configured keywords nationwide using the public
 Job-Room seven-day filter. It uses the public site's 20-row pages and carries
 the original sort order to each subsequent page. The issue lists the conservative
 Paris date range (today and six preceding days), the previous healthy issue,
-and counts for every keyword. It includes the IDs of all shortlisted jobs before
-the 40-job preview.
+and counts for every keyword. The complete ID index and per-query diagnostics
+remain in the issue body.
+
+## Reading the shortlist
+
+Read the `Complete shortlist` table for **every** candidate. Each row has its
+rank, stable ID, title, employer, location, publication date, relevance score
+and a web application link. When a web link is unavailable, the row links to the
+public Job-Room listing instead. Check the employer and the application form
+before treating a vacancy as open.
+
+The table appears in the issue whenever it fits. Otherwise the issue specifies
+how many numbered comments to read. Collect only comments by
+`github-actions[bot]` headed `Job-Room shortlist RUN_ID (part i/n)` on that
+issue. Require all parts and verify the ordered IDs and count against the index.
+An upload in progress keeps a diagnostic title and no success marker. Only the
+last successful upload allows the issue to be promoted to a result.
+
+Each post has a 60,000-byte budget. The optional preview of up to 40 jobs
+shrinks before any required data. A row that cannot fit even on its own
+produces a diagnostic. Older issues without the table still require individual
+lookup for IDs missing from their previews.
+
+## Validation
 
 A result needs exact per-keyword totals, successful detail lookups, and a
 trusted healthy scan within the seven-day window. A gap in the history, a
